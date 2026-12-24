@@ -143,9 +143,9 @@ class SortPlugin(IPlugin):
                 new_spike_object = spike_object.autosort()
 
                 new_label = spike_label
+                raw_object = data_object.getRaw(channel_ID)
                 if not overwrite:
                     # generate label name
-                    raw_object = data_object.getRaw(channel_ID)
                     if len(raw_object.spikes) > 0:
                         i = len(raw_object.spikes)
                         while True:

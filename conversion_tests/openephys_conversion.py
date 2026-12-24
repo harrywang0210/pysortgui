@@ -3,6 +3,8 @@
 Run with: python -m unittest conversion_tests/openephys_conversion.py
 """
 import os
+import shutil
+import stat
 import tempfile
 import unittest
 
@@ -11,7 +13,8 @@ import tables
 from click.testing import CliRunner
 
 from pysortgui.DataStructure import openephys, pyephysv3
-from pysortgui.DataStructure.datav3 import SpikeSorterData
+from pysortgui.DataStructure.datav3 import DiscreteData, SpikeSorterData
+from pysortgui.DataStructure.FunctionsLib import Sorting
 from pysortgui.plugins.cli import pysortgui_cli
 from pysortgui.plugins.data_export import DataConvert
 
@@ -32,6 +35,38 @@ def header(channel, channel_type, bit_volts):
             "header.sampleRate = 30000;\nheader.blockLength = 1024;\n"
             f"header.bufferSize = 1024;\nheader.bitVolts = {bit_volts};\n")
     return text.encode().ljust(1024)
+
+
+def new_header(text):
+    """The same header as Open Ephys 0.6.1 writes it."""
+    return (text.rstrip().replace(b'header.sampleRate = 30000;', b'30000;')
+            .replace(b'0.4', b'0.6').ljust(1024))
+
+
+def new_event_header(text):
+    return new_header(text).rstrip().replace(b'30000;', b';').ljust(1024)
+
+
+def make_new_recording(folder, block_starts, first=FIRST, suffix=''):
+    """Like make_recording, with the names, headers and messages of version 0.6."""
+    temp = os.path.join(folder, 'temp')
+    data = make_recording(temp, block_starts, messages=False, first=first)
+    for old, new, change in (
+            ('100_CH1.continuous', '100_RhythmData_CH1', new_header),
+            ('100_CH2.continuous', '100_RhythmData_CH2', new_header),
+            ('all_channels.events', '100_RhythmData', new_event_header)):
+        with open(os.path.join(temp, old), 'rb') as f:
+            content = f.read()
+        ext = os.path.splitext(old)[1]
+        with open(os.path.join(folder, new + suffix + ext), 'wb') as f:
+            f.write(change(content[:1024]) + content[1024:])
+    os.replace(os.path.join(temp, 'settings.xml'),
+               os.path.join(folder, f'settings{suffix}.xml'))
+    with open(os.path.join(folder, f'messages{suffix}.events'), 'w') as f:
+        f.write('1662627256287, Software Time (milliseconds)\n'
+                f'{first}, Start Time for Board (100) - Rhythm Data @ 30000 Hz\n')
+    shutil.rmtree(temp)
+    return data
 
 
 def make_recording(folder, block_starts, messages=True, settings=True, first=FIRST):
@@ -176,6 +211,88 @@ class ConversionTest(unittest.TestCase):
             f.write(header('CH1', 'Continuous', '__import__("os").getpid()'))
         with self.assertRaises(ValueError):
             openephys.readOpenEphysHeader(path)
+
+    def test_version_06_events_have_a_rate(self):
+        make_new_recording(self.folder, self.starts)
+        self.convert()
+        self.assertEqual(self.read('/EventsHeader')['SamplingFreq'][0], 30000)
+        self.assertEqual(self.read('/Events/event100/TimeStamps')[0], EVENT_AT)
+
+    def test_restarted_acquisition(self):
+        first = make_new_recording(self.folder, self.starts)
+        second = make_new_recording(self.folder, self.starts[:3], first=7000, suffix='_2')
+        self.assertFalse(np.array_equal(first['CH1'], second['CH1']))
+        self.convert()
+        np.testing.assert_array_equal(self.read('/Raws/raw000', True), first['CH1'])
+        np.testing.assert_array_equal(
+            self.read('/Raws/TimeStamps', True), self.true_time)
+
+        # the later one converts from its own folder
+        own = os.path.join(self.folder, 'second')
+        os.makedirs(own)
+        for name in os.listdir(self.folder):
+            if '_2.' in name:
+                shutil.move(os.path.join(self.folder, name), own)
+        self.folder, self.h5 = own, os.path.join(own, 'second.h5')
+        self.convert()
+        np.testing.assert_array_equal(self.read('/Raws/raw000', True), second['CH1'])
+        self.assertEqual(self.read('/Raws/TimeStamps', True)[0], 0)
+        self.assertEqual(self.read('/Events/event100/TimeStamps')[0], EVENT_AT)
+
+    def test_experiment_suffix(self):
+        for name, suffix in (('100_CH1.continuous', ''), ('100_CH1_2.continuous', '_2'),
+                             ('100_1.continuous', ''), ('100_1_3.continuous', '_3'),
+                             ('all_channels.events', ''), ('messages_2.events', '_2')):
+            self.assertEqual(openephys._experimentSuffix(name), suffix, name)
+
+    def test_damaged_channel_is_not_used_as_clock(self):
+        make_recording(self.folder, self.starts)
+        with open(os.path.join(self.folder, '100_CH1.continuous'), 'r+b') as f:
+            f.seek(1024 + 3 * 2070)
+            f.write(b'x' * 2070)
+        with self.assertLogs(openephys.logger, 'WARNING'):
+            self.convert()
+        np.testing.assert_array_equal(
+            self.read('/Raws/TimeStamps', True), self.true_time)
+
+
+class AutosortTest(unittest.TestCase):
+    def spikes(self, folder):
+        """300 spikes of three shapes; every tenth one is marked invalid (unit 5)."""
+        rng = np.random.default_rng(0)
+        shape = np.sin(np.linspace(0, 6, 36)) * np.array([[100], [200], [300]])
+        waveforms = shape[np.arange(300) % 3] + rng.normal(0, 5, (300, 36))
+        units = np.where(np.arange(300) % 10 == 0, 5, 0)
+        path = os.path.join(folder, 'rec.h5')
+        open(path, 'w').close()
+        data = DiscreteData(filename=path, data_format='pyephys', data_type='Spikes',
+                            header={'ID': 0, 'Name': 'CH1', 'SamplingFreq': 30000},
+                            timestamps=np.arange(300) * 100, unit_IDs=units,
+                            waveforms=waveforms)
+        return data.setUnit(units, unsorted_unit_ID=0, invalid_unit_ID=5), units == 5
+
+    def test_invalid_spikes_stay_invalid(self):
+        with tempfile.TemporaryDirectory() as folder:
+            spikes, invalid = self.spikes(folder)
+            self.assertEqual(spikes.invalid_unit_ID, 5)
+            result = spikes.autosort()
+        np.testing.assert_array_equal(
+            result.unit_IDs == result.invalid_unit_ID, invalid)
+        self.assertGreater(len(np.unique(result.unit_IDs[~invalid])), 1)
+
+    def test_nothing_left_to_sort(self):
+        with tempfile.TemporaryDirectory() as folder:
+            spikes, _ = self.spikes(folder)
+            spikes = spikes.setUnit(np.full(300, 5), invalid_unit_ID=5)
+            np.testing.assert_array_equal(spikes.autosort().unit_IDs, spikes.unit_IDs)
+
+    @unittest.skipIf(os.name == 'nt', 'no execute permission on Windows')
+    def test_klustakwik_can_run_after_losing_permission(self):
+        path = Sorting._KlustaKwik_executable()
+        mode = os.stat(path).st_mode
+        self.addCleanup(os.chmod, path, mode)
+        os.chmod(path, mode & ~0o111)
+        self.assertTrue(os.stat(Sorting._KlustaKwik_executable()).st_mode & stat.S_IXUSR)
 
 
 if __name__ == '__main__':

@@ -146,7 +146,7 @@ def auto_sort(
     logger.info(msg)
     # PCAs feature
     if waveforms.shape[0] < 42:
-        msg = 'Few Waveforms. Skipping'
+        logger.warning('Fewer than 42 waveforms. Not sorted.')
         return
 
     feat = feat[:, 0:4]
@@ -234,4 +234,12 @@ def _KlustaKwik_executable():
         relative_path = '../../External/bins/KlustaKwik'
 
     path = os.path.split(__file__)[0] + os.path.sep
-    return os.path.abspath(path + relative_path)
+    path = os.path.abspath(path + relative_path)
+    if not os.access(path, os.X_OK):
+        # a copy or an install can lose the permission to run it
+        try:
+            os.chmod(path, os.stat(path).st_mode | 0o111)
+        except OSError as error:
+            raise PermissionError(
+                f'KlustaKwik can not be run. Allow it with: chmod +x "{path}"') from error
+    return path

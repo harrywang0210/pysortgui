@@ -902,7 +902,7 @@ class DiscreteData(object):
         if not 'ID' in self.unit_header.columns and not 'UnitType' in self.unit_header.columns:
             return None
 
-        if 'Unsorted' in self.unit_header['UnitType']:
+        if 'Unsorted' in self.unit_header['UnitType'].values:
             self._unsorted_unit_ID = self.unit_header.loc[self.unit_header['UnitType'].isin(
                 ['Unsorted']), 'ID'].values[0]
 
@@ -913,7 +913,7 @@ class DiscreteData(object):
         if not 'ID' in self.unit_header.columns and not 'UnitType' in self.unit_header.columns:
             return None
 
-        if 'Invalid' in self.unit_header['UnitType']:
+        if 'Invalid' in self.unit_header['UnitType'].values:
             self._invalid_unit_ID = self.unit_header.loc[self.unit_header['UnitType'].isin(
                 ['Invalid']), 'ID'].values[0]
         return self._invalid_unit_ID
@@ -1124,27 +1124,36 @@ class DiscreteData(object):
     def autosort(self):
         """Use Klustakwik to sort spikes.
         By default unsorted unit id is 0, and invalid unit id is the last.
+        Spikes in the invalid unit are left out of the sorting and stay invalid.
         """
         if self._data_type != 'Spikes':
             logger.warning('Not spike type data.')
             return
 
-        feat = self.waveformsPCA(ignore_invalid=True)
         new_invalid_unit_ID = None
+        if not self.invalid_unit_ID is None and (self._unit_IDs == self.invalid_unit_ID).all():
+            logger.warning('All spikes are invalid. Nothing to sort.')
+            return self.createCopy()
+
+        feat = self.waveformsPCA(ignore_invalid=True)
         if not self.invalid_unit_ID is None:
-            ignored_mask = ~(self._unit_IDs == self.invalid_unit_ID)
+            valid_mask = self._unit_IDs != self.invalid_unit_ID
             new_sort_unit_ID = auto_sort(self.filename, self.channel_ID, feat,
-                                         self.waveforms[ignored_mask],
-                                         self.timestamps[ignored_mask], sorting=None, re_sort=True)
+                                         self.waveforms[valid_mask],
+                                         self.timestamps[valid_mask], sorting=None, re_sort=True)
+            if new_sort_unit_ID is None:
+                return self.createCopy()
             # by default invalid unit is last one
-            new_invalid_unit_ID = np.max(new_unit_IDs) + 1
-            new_unit_IDs = np.ones(len(self._unit_IDs)) * new_invalid_unit_ID
-            new_unit_IDs[~ignored_mask] = new_sort_unit_ID
+            new_invalid_unit_ID = int(np.max(new_sort_unit_ID)) + 1
+            new_unit_IDs = np.full(len(self._unit_IDs), new_invalid_unit_ID)
+            new_unit_IDs[valid_mask] = new_sort_unit_ID
 
         else:
             new_unit_IDs = auto_sort(self.filename, self.channel_ID, feat,
                                      self.waveforms,
                                      self.timestamps, sorting=None, re_sort=True)
+            if new_unit_IDs is None:
+                return self.createCopy()
         # logger.critical('Unimplemented function.')
         return self.setUnit(new_unit_IDs=new_unit_IDs,
                             unsorted_unit_ID=0,
