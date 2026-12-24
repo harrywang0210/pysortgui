@@ -1,3 +1,4 @@
+import ast
 import logging
 import os
 import re
@@ -267,7 +268,8 @@ def readOpenEphysHeader(file_name: str) -> OpenEphysHeader:
             if '=' in item:
                 splited_item = item.split(' = ')
                 key = splited_item[0].strip()
-                value = eval(splited_item[1])
+                # header values are plain numbers or quoted strings
+                value = ast.literal_eval(splited_item[1].strip())
                 header[key] = value
             else:
                 try:
@@ -291,6 +293,7 @@ def loadContinuousHeader(file_name: str, dtype=_CONTINUOUS_RECORD_DTYPE) -> tupl
     """
     header = readOpenEphysHeader(file_name)
 
+    pid = None
     if re.findall(r'(^[0-9]+)_', os.path.basename(file_name)):
         pid = int(re.findall(r'(^[0-9]+)_',
                              os.path.basename(file_name))[0])
@@ -303,8 +306,13 @@ def loadContinuousHeader(file_name: str, dtype=_CONTINUOUS_RECORD_DTYPE) -> tupl
     root = None
     if os.path.isfile(xml_file):
         root = ET.parse(xml_file).getroot()
+    else:
+        logger.warning(f'No settings.xml beside {file_name}. '
+                       'Filter cutoffs are unknown (saved as 0) and the ID is '
+                       'taken from the channel name.')
+        header.ID = -1
 
-    if pid is not None:
+    if pid is not None and root is not None:
         try:
             search = ".//PROCESSOR[@NodeId='{}']/EDITOR".format(pid)
             finfo = root.findall(search)[0].attrib
@@ -365,7 +373,7 @@ def loadContinuousHeader(file_name: str, dtype=_CONTINUOUS_RECORD_DTYPE) -> tupl
     #                             dtype=dtype, shape=(n_records, 1))
 
     raws_header = RawsHeader(ADC=header.bitVolts,
-                             Bank=pid,
+                             Bank=pid if pid is not None else 0,
                              ID=header.ID,
                              Pin=header.ID,
                              Name=header.channel,
@@ -472,8 +480,7 @@ def loadTimestamps(file_name: str, dtype=_CONTINUOUS_RECORD_DTYPE) -> np.ndarray
             np.arange(SAMPLES_PER_RECORD)
         expanded_timestamps = expanded_timestamps.flatten()
 
-        if expanded_timestamps.max() < 2**32 - 1:
-            expanded_timestamps = expanded_timestamps.astype(np.int32)
+        expanded_timestamps = _compressTimestamps(expanded_timestamps)
 
     return expanded_timestamps
 
@@ -511,8 +518,7 @@ def loadEvents(file_name: str, bank: int, dtype=_EVENT_RECORD_DTYPE):
     # getting  timestamps
     timestamps = ev_per_bank['timestamp'] - time_first_point
     # trying to compress data
-    if timestamps.max() < 2**32 - 1:
-        timestamps = timestamps.astype(np.int32)
+    timestamps = _compressTimestamps(timestamps)
     channels = ev_per_bank['channel']
     types = ev_per_bank['eventtype']
     stati = ev_per_bank['eventid']
@@ -548,6 +554,36 @@ def loadEvents(file_name: str, bank: int, dtype=_EVENT_RECORD_DTYPE):
             "timestamps": timestamps}
 
 
+def _compressTimestamps(timestamps: np.ndarray) -> np.ndarray:
+    """Store timestamps as int32 when every value fits, otherwise keep int64.
+
+    int32 holds up to 2**31 - 1 samples, about 19.9 hours at 30 kHz.
+    """
+    limits = np.iinfo(np.int32)
+    if timestamps.min() >= limits.min and timestamps.max() <= limits.max:
+        return timestamps.astype(np.int32)
+    return timestamps
+
+
+def _getFirstContinuousTimestamp(folder: str) -> int | None:
+    """First recorded timestamp in a folder, read from its .continuous files.
+
+    Uses the first CH file, which is also where the global timestamps come from.
+    Returns None if the folder has no .continuous file with data.
+    """
+    names = sorted(name for name in os.listdir(folder or '.')
+                   if name.endswith('.continuous'))
+    names.sort(key=lambda name: 'CH' not in name)
+    for name in names:
+        path = os.path.join(folder, name)
+        if os.stat(path).st_size < NUM_HEADER_BYTES + _CONTINUOUS_RECORD_DTYPE.itemsize:
+            continue
+        first = np.fromfile(path, dtype=_CONTINUOUS_RECORD_DTYPE, count=1,
+                            offset=NUM_HEADER_BYTES)
+        return int(first['timestamp'][0])
+    return None
+
+
 def _getTimeFirstPoint(file_name: str) -> int | float:
     '''
     Finds the time of first point for openephys data
@@ -571,8 +607,19 @@ def _getTimeFirstPoint(file_name: str) -> int | float:
                 if search is not None:
                     return int(search.group(1))
 
+    # Without a start time, every file in the folder must still share one zero.
+    # The first event is not that zero: it can come long after the recording starts.
+    time_first_point = _getFirstContinuousTimestamp(location)
+    if time_first_point is not None:
+        logger.warning('No start time in messages.events. '
+                       'Using the first sample of the recording as time zero.')
+        return time_first_point
+
     if os.stat(file_name).st_size <= NUM_HEADER_BYTES:
         return
+
+    logger.warning('No start time in messages.events and no .continuous file. '
+                   f'Using the first record of {file_name} as time zero.')
 
     if ext == '.continuous':
         with open(file_name, 'r') as data_file:

@@ -110,6 +110,8 @@ class SpikeSorterData(object):
 
     @property
     def records_timestamps(self):
+        if self._records_timestamps is None:
+            return None
         return self._records_timestamps.copy()
 
     def _getTimestamps(self, filename):
@@ -382,7 +384,37 @@ class SpikeSorterData(object):
 
             self.saveChannel(channel_ID)
 
-    def export(self, new_filename: str = '', data_format: str = 'pyephys'):
+    def checkExport(self, new_filename: str = '', overwrite: bool = False) -> str:
+        """Check that an export can be written, before doing any long computation.
+
+        Args:
+            new_filename (str, optional): See export. Defaults to ''.
+            overwrite (bool, optional): See export. Defaults to False.
+
+        Returns:
+            str: Full path of the .h5 file that export will write.
+
+        Raises:
+            FileExistsError: The file exists and overwrite is False.
+            ValueError: The file is the one this data was loaded from.
+        """
+        if new_filename == '':
+            dirname = os.path.splitext(self.path)[0]
+            new_filename = os.path.join(dirname, os.path.basename(dirname))
+        if os.path.splitext(new_filename)[1] != '.h5':
+            new_filename = os.path.splitext(new_filename)[0] + '.h5'
+        new_filename = os.path.abspath(new_filename)
+
+        if (self._data_format == 'pyephys' and os.path.exists(new_filename)
+                and os.path.samefile(new_filename, pyephys._toH5Filename(self.path))):
+            raise ValueError(
+                f'Can not export {new_filename} onto itself. '
+                'Use save, or choose another file name.')
+        pyephys.checkOverwrite(new_filename, overwrite)
+        return new_filename
+
+    def export(self, new_filename: str = '', data_format: str = 'pyephys',
+               overwrite: bool = False):
         """Export data to other format. Currently only has pyephys format.
 
         Args:
@@ -390,20 +422,15 @@ class SpikeSorterData(object):
             If is '', save it in a folder named after the file's basename (without the extension). 
             If the folder does not exist, create it.Defaults to ''.
             data_format (str, optional): _description_. Defaults to 'pyephys'.
+            overwrite (bool, optional): Erase an existing file, including any sorting saved in it.
+            Defaults to False, which raises FileExistsError.
         """
 
-        if new_filename == '':
-            dirname = os.path.splitext(self.path)[0]
-            if not os.path.exists(dirname):
-                os.makedirs(dirname)
-            first_basename = os.path.basename(dirname)
-            new_filename = os.path.join(dirname, first_basename)
-
         if data_format == 'pyephys':
-            if os.path.splitext(new_filename)[1] != '.h5':
-                new_filename = os.path.splitext(new_filename)[0] + '.h5'
+            new_filename = self.checkExport(new_filename, overwrite=overwrite)
+            os.makedirs(os.path.dirname(new_filename), exist_ok=True)
             logger.info(f'Export and save result to {new_filename}...')
-            pyephys.exportToPyephys(new_filename, self)
+            pyephys.exportToPyephys(new_filename, self, overwrite=overwrite)
 
         else:
             logger.info(
