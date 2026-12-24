@@ -1,3 +1,4 @@
+import ast
 import logging
 import os
 import re
@@ -22,10 +23,8 @@ _FILE_EXTENSIONS = [
     '.xml',
 ]
 
-_NON_DATA_FILES = [
-    'settings.xml',
-    'messages.events'
-]
+# settings.xml, messages.events, and settings_2.xml, messages_2.events, ...
+_NON_DATA_FILES = re.compile(r'(settings(_\d+)?\.xml|messages(_\d+)?\.events)$')
 
 # __all__ = ['read_header']
 
@@ -164,15 +163,42 @@ class OpenEphysHeader(DataClass):
 #     return data
 
 
+def _experimentSuffix(file_name: str) -> str:
+    """'' for files of the first acquisition, '_2', '_3', ... for later ones.
+
+    Stopping and restarting acquisition resets the clock, and Open Ephys adds this
+    suffix to every file name. Files with different suffixes must not be combined.
+    """
+    base = os.path.splitext(os.path.basename(file_name))[0]
+    # without the processor number, so that 100_1 is channel 1, not acquisition 1
+    base = re.sub(r'^\d+_', '', base)
+    match = re.search(r'.(_\d+)$', base)
+    return match.group(1) if match else ''
+
+
 def getFilesInFolder(dir_path: str):
+    """List the data files of one acquisition in a folder: the first one there is.
+
+    To convert a later acquisition, move its files (with the same suffix, including
+    messages_2.events and settings_2.xml) to a folder of their own.
+    """
     file_list = [os.path.join(dir_path, file_name)
                  for file_name in os.listdir(dir_path)]
     files = []
     for file_path in file_list:
         ext = os.path.splitext(file_path)[1]
         if ext in _FILE_EXTENSIONS:
-            if not os.path.basename(file_path) in _NON_DATA_FILES:
+            if not _NON_DATA_FILES.match(os.path.basename(file_path)):
                 files.append(file_path)
+
+    suffixes = sorted({_experimentSuffix(file_path) for file_path in files},
+                      key=lambda suffix: int(suffix[1:] or 1))
+    if len(suffixes) > 1:
+        logger.warning(f'{dir_path} holds {len(suffixes)} separate acquisitions, each with '
+                       'its own clock. Only the first is read. Move files ending in '
+                       f'{", ".join(suffixes[1:])} to their own folders to convert them.')
+        files = [file_path for file_path in files
+                 if _experimentSuffix(file_path) == suffixes[0]]
 
     return files
 
@@ -200,7 +226,7 @@ def loadOpenephysHeader(file_list: list[str]):
     for file_path in file_list:
         ext = os.path.splitext(file_path)[1]
         if ext in _FILE_EXTENSIONS:
-            if os.path.basename(file_path) in _NON_DATA_FILES:
+            if _NON_DATA_FILES.match(os.path.basename(file_path)):
                 continue
 
         if ext == '.continuous':
@@ -267,7 +293,8 @@ def readOpenEphysHeader(file_name: str) -> OpenEphysHeader:
             if '=' in item:
                 splited_item = item.split(' = ')
                 key = splited_item[0].strip()
-                value = eval(splited_item[1])
+                # header values are plain numbers or quoted strings
+                value = ast.literal_eval(splited_item[1].strip())
                 header[key] = value
             else:
                 try:
@@ -291,20 +318,28 @@ def loadContinuousHeader(file_name: str, dtype=_CONTINUOUS_RECORD_DTYPE) -> tupl
     """
     header = readOpenEphysHeader(file_name)
 
+    pid = None
     if re.findall(r'(^[0-9]+)_', os.path.basename(file_name)):
         pid = int(re.findall(r'(^[0-9]+)_',
                              os.path.basename(file_name))[0])
 
         # get extend infomation
-    xml_file = 'settings.xml'
     file_path = os.path.split(file_name)[0]
-    xml_file = os.path.join(file_path, xml_file)
+    xml_file = os.path.join(
+        file_path, f'settings{_experimentSuffix(file_name)}.xml')
+    if not os.path.isfile(xml_file):
+        xml_file = os.path.join(file_path, 'settings.xml')
 
     root = None
     if os.path.isfile(xml_file):
         root = ET.parse(xml_file).getroot()
+    else:
+        logger.warning(f'No settings.xml beside {file_name}. '
+                       'Filter cutoffs are unknown (saved as 0) and the ID is '
+                       'taken from the channel name.')
+        header.ID = -1
 
-    if pid is not None:
+    if pid is not None and root is not None:
         try:
             search = ".//PROCESSOR[@NodeId='{}']/EDITOR".format(pid)
             finfo = root.findall(search)[0].attrib
@@ -365,7 +400,7 @@ def loadContinuousHeader(file_name: str, dtype=_CONTINUOUS_RECORD_DTYPE) -> tupl
     #                             dtype=dtype, shape=(n_records, 1))
 
     raws_header = RawsHeader(ADC=header.bitVolts,
-                             Bank=pid,
+                             Bank=pid if pid is not None else 0,
                              ID=header.ID,
                              Pin=header.ID,
                              Name=header.channel,
@@ -394,6 +429,9 @@ def loadEventsHeader(file_name: str, dtype=_EVENT_RECORD_DTYPE) -> tuple[FileHea
         tuple[FileHeader, list[EventsHeader]]: _description_
     """
     header = readOpenEphysHeader(file_name)
+    if header.sampleRate == 0:
+        # Open Ephys 0.6 and later leave it out of the header of .events files
+        header.sampleRate = _getSamplingFreq(file_name)
     events = np.memmap(file_name, dtype=dtype, offset=NUM_HEADER_BYTES)
 
     # events = np.fromfile(in_file, dtype=dtype)
@@ -444,6 +482,10 @@ def loadContinuous(file_name: str, dtype=_CONTINUOUS_RECORD_DTYPE) -> np.ndarray
     with open(file_name, 'rb') as in_file:
         in_file.seek(NUM_HEADER_BYTES)
         continuous = np.fromfile(in_file, dtype=dtype)
+        if not _recordsAreIntact(continuous):
+            logger.warning(f'{file_name} is damaged: its samples can not be trusted. '
+                           'Old Open Ephys versions wrote channels with the same '
+                           'name (AUX1 of two headstages) into one file.')
         data = continuous['records'].flatten()
 
     return data
@@ -466,14 +508,16 @@ def loadTimestamps(file_name: str, dtype=_CONTINUOUS_RECORD_DTYPE) -> np.ndarray
     with open(file_name, 'rb') as in_file:
         in_file.seek(NUM_HEADER_BYTES)
         continuous = np.fromfile(in_file, dtype=dtype)
+        if not _recordsAreIntact(continuous):
+            # its timestamps would give every spike an impossible time
+            raise ValueError(f'{file_name} is damaged.')
 
         timestamps = continuous['timestamp'].flatten() - time_first_point
         expanded_timestamps = timestamps[:, np.newaxis] + \
             np.arange(SAMPLES_PER_RECORD)
         expanded_timestamps = expanded_timestamps.flatten()
 
-        if expanded_timestamps.max() < 2**32 - 1:
-            expanded_timestamps = expanded_timestamps.astype(np.int32)
+        expanded_timestamps = _compressTimestamps(expanded_timestamps)
 
     return expanded_timestamps
 
@@ -511,8 +555,7 @@ def loadEvents(file_name: str, bank: int, dtype=_EVENT_RECORD_DTYPE):
     # getting  timestamps
     timestamps = ev_per_bank['timestamp'] - time_first_point
     # trying to compress data
-    if timestamps.max() < 2**32 - 1:
-        timestamps = timestamps.astype(np.int32)
+    timestamps = _compressTimestamps(timestamps)
     channels = ev_per_bank['channel']
     types = ev_per_bank['eventtype']
     stati = ev_per_bank['eventid']
@@ -548,6 +591,57 @@ def loadEvents(file_name: str, bank: int, dtype=_EVENT_RECORD_DTYPE):
             "timestamps": timestamps}
 
 
+def _compressTimestamps(timestamps: np.ndarray) -> np.ndarray:
+    """Store timestamps as int32 when every value fits, otherwise keep int64.
+
+    int32 holds up to 2**31 - 1 samples, about 19.9 hours at 30 kHz.
+    """
+    limits = np.iinfo(np.int32)
+    if timestamps.min() >= limits.min and timestamps.max() <= limits.max:
+        return timestamps.astype(np.int32)
+    return timestamps
+
+
+def _recordsAreIntact(records: np.ndarray) -> bool:
+    """Whether every record has the expected length and end marker."""
+    return bool((records['nsamples'] == SAMPLES_PER_RECORD).all()
+                and (records['marker'] == RECORD_MARKER).all())
+
+
+def _getSamplingFreq(file_name: str) -> int:
+    """Sampling rate of an .events file, from a .continuous file of the same stream."""
+    folder = os.path.split(file_name)[0]
+    suffix = _experimentSuffix(file_name)
+    stream = os.path.basename(file_name).removesuffix(f'{suffix}.events') + '_'
+    names = [name for name in sorted(os.listdir(folder or '.'))
+             if name.endswith('.continuous') and _experimentSuffix(name) == suffix]
+    names.sort(key=lambda name: not name.startswith(stream))
+    for name in names:
+        return readOpenEphysHeader(os.path.join(folder, name)).sampleRate
+    logger.warning(f'The sampling rate of {file_name} is unknown (saved as 0).')
+    return 0
+
+
+def _getFirstContinuousTimestamp(folder: str, suffix: str = '') -> int | None:
+    """First recorded timestamp of one acquisition, read from its .continuous files.
+
+    Uses the first CH file, which is also where the global timestamps come from.
+    Returns None if the folder has no .continuous file with data.
+    """
+    names = sorted(name for name in os.listdir(folder or '.')
+                   if name.endswith('.continuous')
+                   and _experimentSuffix(name) == suffix)
+    names.sort(key=lambda name: 'CH' not in name)
+    for name in names:
+        path = os.path.join(folder, name)
+        if os.stat(path).st_size < NUM_HEADER_BYTES + _CONTINUOUS_RECORD_DTYPE.itemsize:
+            continue
+        first = np.fromfile(path, dtype=_CONTINUOUS_RECORD_DTYPE, count=1,
+                            offset=NUM_HEADER_BYTES)
+        return int(first['timestamp'][0])
+    return None
+
+
 def _getTimeFirstPoint(file_name: str) -> int | float:
     '''
     Finds the time of first point for openephys data
@@ -555,11 +649,12 @@ def _getTimeFirstPoint(file_name: str) -> int | float:
     :type file_name:
     '''
 
-    # trying to find messages.events
+    # trying to find messages.events, or messages_2.events for a later acquisition
     location = os.path.split(file_name)[0]
     _, ext = os.path.splitext(file_name)
 
-    msg_ev_file = os.path.join(location, 'messages.events')
+    suffix = _experimentSuffix(file_name)
+    msg_ev_file = os.path.join(location, f'messages{suffix}.events')
     if os.path.isfile(msg_ev_file):
         with open(msg_ev_file, 'r') as text_file:
             text = text_file.read()
@@ -571,8 +666,19 @@ def _getTimeFirstPoint(file_name: str) -> int | float:
                 if search is not None:
                     return int(search.group(1))
 
+    # Without a start time, every file in the folder must still share one zero.
+    # The first event is not that zero: it can come long after the recording starts.
+    time_first_point = _getFirstContinuousTimestamp(location, suffix)
+    if time_first_point is not None:
+        logger.warning('No start time in messages.events. '
+                       'Using the first sample of the recording as time zero.')
+        return time_first_point
+
     if os.stat(file_name).st_size <= NUM_HEADER_BYTES:
         return
+
+    logger.warning('No start time in messages.events and no .continuous file. '
+                   f'Using the first record of {file_name} as time zero.')
 
     if ext == '.continuous':
         with open(file_name, 'r') as data_file:

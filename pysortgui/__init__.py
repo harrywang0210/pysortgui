@@ -9,6 +9,8 @@ Python.
 '''
 import logging
 
+from pysortgui._version import __version__
+
 _DEBUG = 1
 
 # non specific imports defaults to none

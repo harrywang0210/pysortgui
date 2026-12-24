@@ -37,18 +37,32 @@ class DataConvert(IPlugin):
         @click.option('-o', '--output_format', 'output_format', type=str, nargs=1,
                       default='pyephys', show_default=True,
                       help='Output file/folder format')
+        @click.option('--overwrite', is_flag=True, default=False, show_default=True,
+                      help='Erase an existing output file, including any sorting saved in it.')
         @click.help_option('-h', '--help')
         @click.pass_context
-        def convert_files(ctx, paths, input_format, output_format):
+        def convert_files(ctx, paths, input_format, output_format, overwrite):
             """Convert files or folders from input_format to output_format.
-            Supports conversion of multiple files."""
+            Supports conversion of multiple files. Files that were already
+            converted are skipped unless --overwrite is given."""
             if len(paths) == 0:
                 paths = '.'
 
+            skipped = []
             for path in paths:
                 data_object = SpikeSorterData(file_or_folder=path,
                                               data_format=input_format)
-                data_object.export(data_format=output_format)
+                try:
+                    data_object.export(data_format=output_format,
+                                       overwrite=overwrite)
+                except FileExistsError as error:
+                    logger.error(error)
+                    skipped.append(path)
+
+            if skipped:
+                raise click.ClickException(
+                    f'Skipped {len(skipped)} already converted: '
+                    f'{", ".join(skipped)}. Use --overwrite to replace them.')
 
         @data.command('create_ref')
         @click.argument('channels', nargs=-1, type=click.INT)
@@ -81,6 +95,9 @@ class DataConvert(IPlugin):
             channels = set(channels)
             data_object = SpikeSorterData(file_or_folder=path,
                                           data_format=input_format)
+            if output_format != input_format:
+                # stop now rather than after the computation
+                data_object.checkExport()
             channel_text = ', '.join([str(i) for i in channels])
             if name is None:
                 name = f'{method}Ref({channel_text})'

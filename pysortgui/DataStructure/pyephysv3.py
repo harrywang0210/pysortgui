@@ -12,16 +12,35 @@ import tables
 if TYPE_CHECKING:
     from .datav3 import ContinuousData, DiscreteData, SpikeSorterData
 
+from pysortgui._version import __version__
 from pysortgui.DataStructure.header_class import (EventsHeader, FileHeader,
                                                   RawsHeader, SpikesHeader)
 
 logger = logging.getLogger(__name__)
 
 
-def loadPyephysHeader(filename):
+def converterVersion(filename: str) -> str:
+    """Name and version of the program that made an .h5 or .h5raw file.
+
+    Files made before version 0.5.0, or by PyEphys, do not record it: ''.
+    """
+    with tables.open_file(filename, mode='r') as file:
+        attrs = file.root._v_attrs
+        if 'converter_version' not in attrs:
+            return ''
+        return f'{attrs.converter} {attrs.converter_version}'
+
+
+def _toH5Filename(filename: str) -> str:
+    """Return the .h5 file that belongs to a .h5raw file."""
     basename, extname = os.path.splitext(filename)
-    if extname == "h5raw":
-        filename = ".".join(basename, "h5")
+    if extname == ".h5raw":
+        return basename + ".h5"
+    return filename
+
+
+def loadPyephysHeader(filename):
+    filename = _toH5Filename(filename)
 
     update_spikes_header = False
     file_header = np.array([])
@@ -111,9 +130,7 @@ def loadPyephysHeader(filename):
 
 def loadRaws(filename: str, path: str, name: str):
     # chan_ID = int(chan_ID)
-    basename, extname = os.path.splitext(filename)
-    if extname == "h5raw":
-        filename = ".".join(basename, "h5")
+    filename = _toH5Filename(filename)
 
     with tables.open_file(filename, mode="r") as file:
         if "/Raws" in file.root:
@@ -128,9 +145,7 @@ def loadRaws(filename: str, path: str, name: str):
 def loadTimestamps(filename: str):
     path = '/Raws'
     name = 'TimeStamps'
-    basename, extname = os.path.splitext(filename)
-    if extname == "h5raw":
-        filename = ".".join(basename, "h5")
+    filename = _toH5Filename(filename)
 
     with tables.open_file(filename, mode="r") as file:
         if "/Raws" in file.root:
@@ -148,9 +163,7 @@ def loadTimestamps(filename: str):
 
 def loadSpikes(filename, path):
     # chan_ID = int(chan_ID)
-    basename, extname = os.path.splitext(filename)
-    if extname == "h5raw":
-        filename = ".".join(basename, "h5")
+    filename = _toH5Filename(filename)
 
     with tables.open_file(filename, mode="r") as file:
         if path not in file.root:
@@ -541,6 +554,10 @@ def saveSpikes(filename: str, ID: int, label: str,
     _saveDiscreteData(filename=filename, path=spikes_data_path,
                       header=header, unit_header=unit_header, unit_IDs=unit_IDs,
                       timestamps=timestamps, waveforms=waveforms)
+    with tables.open_file(filename, mode='a') as file:
+        if spikes_data_path in file.root:
+            file.set_node_attr(spikes_data_path, 'saved_with',
+                               f'PySortGUI {__version__}')
 
 
 def deleteSpikes(filename: str, ID: int, label: str):
@@ -596,16 +613,39 @@ def deleteEvents(filename: str, ID: int):
     _deleteData(filename=filename, path=events_data_path)
 
 
-def exportToPyephys(new_filename: str, data_object: SpikeSorterData):
+def checkOverwrite(new_filename: str, overwrite: bool):
+    """Raise FileExistsError if an export would erase existing files."""
+    existing = [f for f in (new_filename, new_filename + 'raw')
+                if os.path.exists(f)]
+    if existing and not overwrite:
+        raise FileExistsError(
+            f'{", ".join(existing)} already exists. Exporting would erase it, '
+            'including any saved sorting.')
+
+
+def exportToPyephys(new_filename: str, data_object: SpikeSorterData, overwrite: bool = False):
+    """Write all data to new_filename (.h5) and new_filename + 'raw' (.h5raw).
+
+    Args:
+        new_filename (str): Path of the new .h5 file.
+        data_object (SpikeSorterData): Data to export.
+        overwrite (bool, optional): Erase existing files, including any sorting
+            saved in them. Defaults to False, which raises FileExistsError.
+    """
+    checkOverwrite(new_filename, overwrite)
+
     filt = tables.Filters(complib='zlib', complevel=1)
     title = os.path.splitext(os.path.basename(new_filename))[0]
-    overwrite = True
-    if overwrite:
-        # renew file, otherwise it might get bigger as long as delete and append data
-        with tables.open_file(new_filename, mode='w', title=title, filters=filt) as file:
-            pass
-        with tables.open_file(new_filename+'raw', mode='w', title=title, filters=filt) as file:
-            pass
+    # renew file, otherwise it might get bigger as long as delete and append data
+    source = 'Open Ephys'
+    if data_object._data_format == 'pyephys':
+        source = 'h5 made by ' + (converterVersion(_toH5Filename(data_object.path))
+                                  or 'an unrecorded version')
+    for name in (new_filename, new_filename+'raw'):
+        with tables.open_file(name, mode='w', title=title, filters=filt) as file:
+            file.root._v_attrs.converter = 'PySortGUI'
+            file.root._v_attrs.converter_version = __version__
+            file.root._v_attrs.converted_from = source
 
     # total_size = 0
     # with tables.open_file(new_filename, mode='r') as h5file:
@@ -624,7 +664,12 @@ def exportToPyephys(new_filename: str, data_object: SpikeSorterData):
     # for file_header in data_object._file_headers:
     #     _saveHeader(filename=new_filename, path='/FileHeader', ID=file_header['ID'],
     #                 header=FileHeader.model_validate(file_header, extra='allow'))
-    saveTimestamps(filename=new_filename, data=data_object.records_timestamps)
+    if data_object.records_timestamps is not None:
+        saveTimestamps(filename=new_filename,
+                       data=data_object.records_timestamps)
+    else:
+        logger.warning('No sample timestamps to export. '
+                       'Gaps in this recording can not be recovered from the new file.')
 
     # Raws
     for ID in data_object.channel_IDs:

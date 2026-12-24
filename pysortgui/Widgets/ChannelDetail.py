@@ -1008,7 +1008,13 @@ class ChannelDetail(WidgetsInterface, Ui_ChannelDetail):
         if new_filename == "":
             return
 
-        self.current_data_object.export(new_filename, 'pyephys')
+        # The save dialog already asked before replacing an existing file.
+        try:
+            self.current_data_object.export(new_filename, 'pyephys',
+                                            overwrite=True)
+        except ValueError as error:
+            QtWidgets.QMessageBox.warning(self, "Export file", str(error))
+            return
         self.openFile(new_filename)
 
         # self.current_data_object = SpikeSorterData(new_filename, 'pyephys')

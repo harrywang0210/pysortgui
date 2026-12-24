@@ -56,6 +56,9 @@ class SortPlugin(IPlugin):
             """Extract waveforms from the specified channel IDs."""
             data_object = SpikeSorterData(file_or_folder=path,
                                           data_format=input_format)
+            if output_format != input_format:
+                # stop now rather than after the computation
+                data_object.checkExport()
 
             for channel_ID in channels:
                 filted_object = data_object.subtractReference(
@@ -128,6 +131,9 @@ class SortPlugin(IPlugin):
 
             data_object = SpikeSorterData(file_or_folder=path,
                                           data_format=input_format)
+            if output_format != input_format:
+                # stop now rather than after the computation
+                data_object.checkExport()
 
             for i in range(0, len(spikes), 2):
                 channel_ID = int(spikes[i])
@@ -137,9 +143,9 @@ class SortPlugin(IPlugin):
                 new_spike_object = spike_object.autosort()
 
                 new_label = spike_label
+                raw_object = data_object.getRaw(channel_ID)
                 if not overwrite:
                     # generate label name
-                    raw_object = data_object.getRaw(channel_ID)
                     if len(raw_object.spikes) > 0:
                         i = len(raw_object.spikes)
                         while True:
@@ -200,6 +206,9 @@ class SortPlugin(IPlugin):
             """Perform Klustakwik sorting after waveform extraction."""
             data_object = SpikeSorterData(file_or_folder=path,
                                           data_format=input_format)
+            if output_format != input_format:
+                # stop now rather than after the computation
+                data_object.checkExport()
 
             for channel_ID in channels:
                 filted_object = data_object.subtractReference(

@@ -14,6 +14,7 @@ from PyQt5 import QtCore, QtWidgets
 from PyQt5.QtWidgets import QApplication
 
 # Load Widgets
+from pysortgui._version import __version__
 from pysortgui.MainWindowDocks import MainWindowDocks
 
 # Important:
@@ -72,7 +73,7 @@ class PySortGUI(MainWindowDocks):
         self.setupUi()
         self.connectMenuActions()
         self.connectWidgets()
-        self.setWindowTitle("PySortGUI")
+        self.setWindowTitle(f"PySortGUI {__version__}")
         self.restoreLayout()
         logger.info('PySortGUI setup finish.')
 
