@@ -9,6 +9,10 @@ Run the following commands in a terminal:
 2. Activate the new conda environment with `conda activate pysortgui`
 3. Install pysortgui: `pip install git+https://github.com/HarryWang0210/PySortGUI.git`
 
+To update an existing installation: `pip install --upgrade git+https://github.com/HarryWang0210/PySortGUI.git`
+
+What changed in each version, and how to tell which version made an h5 file: [CHANGELOG.md](CHANGELOG.md)
+
 ## Running PySortGUI
 Running with gui: `pysortgui`  
 Running without gui for bulk processing: `pysortgui-cli {command}`

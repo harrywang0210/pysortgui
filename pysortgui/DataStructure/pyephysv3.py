@@ -12,10 +12,23 @@ import tables
 if TYPE_CHECKING:
     from .datav3 import ContinuousData, DiscreteData, SpikeSorterData
 
+from pysortgui._version import __version__
 from pysortgui.DataStructure.header_class import (EventsHeader, FileHeader,
                                                   RawsHeader, SpikesHeader)
 
 logger = logging.getLogger(__name__)
+
+
+def converterVersion(filename: str) -> str:
+    """Name and version of the program that made an .h5 or .h5raw file.
+
+    Files made before version 0.5.0, or by PyEphys, do not record it: ''.
+    """
+    with tables.open_file(filename, mode='r') as file:
+        attrs = file.root._v_attrs
+        if 'converter_version' not in attrs:
+            return ''
+        return f'{attrs.converter} {attrs.converter_version}'
 
 
 def _toH5Filename(filename: str) -> str:
@@ -541,6 +554,10 @@ def saveSpikes(filename: str, ID: int, label: str,
     _saveDiscreteData(filename=filename, path=spikes_data_path,
                       header=header, unit_header=unit_header, unit_IDs=unit_IDs,
                       timestamps=timestamps, waveforms=waveforms)
+    with tables.open_file(filename, mode='a') as file:
+        if spikes_data_path in file.root:
+            file.set_node_attr(spikes_data_path, 'saved_with',
+                               f'PySortGUI {__version__}')
 
 
 def deleteSpikes(filename: str, ID: int, label: str):
@@ -620,10 +637,15 @@ def exportToPyephys(new_filename: str, data_object: SpikeSorterData, overwrite: 
     filt = tables.Filters(complib='zlib', complevel=1)
     title = os.path.splitext(os.path.basename(new_filename))[0]
     # renew file, otherwise it might get bigger as long as delete and append data
-    with tables.open_file(new_filename, mode='w', title=title, filters=filt) as file:
-        pass
-    with tables.open_file(new_filename+'raw', mode='w', title=title, filters=filt) as file:
-        pass
+    source = 'Open Ephys'
+    if data_object._data_format == 'pyephys':
+        source = 'h5 made by ' + (converterVersion(_toH5Filename(data_object.path))
+                                  or 'an unrecorded version')
+    for name in (new_filename, new_filename+'raw'):
+        with tables.open_file(name, mode='w', title=title, filters=filt) as file:
+            file.root._v_attrs.converter = 'PySortGUI'
+            file.root._v_attrs.converter_version = __version__
+            file.root._v_attrs.converted_from = source
 
     # total_size = 0
     # with tables.open_file(new_filename, mode='r') as h5file:

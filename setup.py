@@ -1,4 +1,5 @@
 import pathlib
+import re
 from setuptools import find_packages, setup
 
 def parse_requirements(filename):
@@ -13,9 +14,12 @@ install_requires = parse_requirements("requirements.txt")
 
 long_description = pathlib.Path("README.md").read_text(encoding="utf8")
 
+version = re.search(r"__version__ = '(.+)'",
+                    pathlib.Path("pysortgui/_version.py").read_text(encoding="utf8")).group(1)
+
 setup(
     name="pysortgui",
-    version="0.4.0",
+    version=version,
     packages=find_packages(),
     entry_points={
         'console_scripts': [

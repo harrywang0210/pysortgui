@@ -12,6 +12,7 @@ import numpy as np
 import tables
 from click.testing import CliRunner
 
+from pysortgui import __version__
 from pysortgui.DataStructure import openephys, pyephysv3
 from pysortgui.DataStructure.datav3 import DiscreteData, SpikeSorterData
 from pysortgui.DataStructure.FunctionsLib import Sorting
@@ -203,6 +204,35 @@ class ConversionTest(unittest.TestCase):
         with tables.open_file(new + 'raw') as file:
             self.assertNotIn('/Raws/TimeStamps', file.root)
             self.assertIn('/Raws/raw000', file.root)
+
+    def test_files_record_the_version(self):
+        make_recording(self.folder, self.starts)
+        self.convert()
+        for name in (self.h5, self.h5 + 'raw'):
+            self.assertEqual(pyephysv3.converterVersion(name), f'PySortGUI {__version__}')
+            with tables.open_file(name) as file:
+                self.assertEqual(file.root._v_attrs.converted_from, 'Open Ephys')
+
+        data = SpikeSorterData(self.h5, 'pyephys')
+        raw = data.getRaw(0, load_data=True)
+        spikes = raw.extractWaveforms(-450)
+        spikes.setLabel('default')
+        raw.setSpike(spikes, 'default')
+        data.saveAll()
+        with tables.open_file(self.h5) as file:
+            self.assertEqual(file.get_node_attr('/Spikes/spike000', 'saved_with'),
+                             f'PySortGUI {__version__}')
+
+        # a file from before 0.5.0 has no version, and a copy of it says so
+        for name in (self.h5, self.h5 + 'raw'):
+            with tables.open_file(name, 'a') as file:
+                del file.root._v_attrs.converter_version
+        self.assertEqual(pyephysv3.converterVersion(self.h5), '')
+        copy = os.path.join(self.folder, 'copy.h5')
+        SpikeSorterData(self.h5, 'pyephys').export(copy)
+        with tables.open_file(copy) as file:
+            self.assertEqual(file.root._v_attrs.converted_from,
+                             'h5 made by an unrecorded version')
 
     def test_header_text_is_not_executed(self):
         make_recording(self.folder, self.starts)
